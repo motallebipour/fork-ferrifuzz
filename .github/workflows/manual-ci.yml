@@ -1,0 +1,103 @@
+name: Manual CI
+run-name: "CI for ${{ inputs.target }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Branch name or full commit SHA on this fork
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.target }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - name: Test core crate (pure Rust, no Python needed)
+        run: cargo test -p ferrifuzz --all-targets
+      - name: Doc tests
+        run: cargo test -p ferrifuzz --doc
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  python:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04 # ubuntu-latest (26.04) has no Python 3.9
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.target }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build wheel and run pytest
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip   # maturin develop needs pip >= 25.1 (--group)
+          .venv/bin/pip install maturin pytest numpy
+          .venv/bin/maturin develop --release
+          .venv/bin/pytest -q
+          for f in examples/python/*.py; do .venv/bin/python "$f" > /dev/null; done
+
+  # Type completeness as editors see it; a real wheel, since verifytypes ignores editable installs.
+  typing:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.target }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Type completeness of the public API
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin pyright
+          .venv/bin/maturin build --release --out dist
+          .venv/bin/pip install --no-deps dist/*.whl
+          # pyright finds site-packages through the `python` on PATH, not VIRTUAL_ENV
+          cd /tmp && PATH=$GITHUB_WORKSPACE/.venv/bin:$PATH pyright --verifytypes ferrifuzz --ignoreexternal
+
+  vscode:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.target }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - run: npm ci
+      - run: npm test
